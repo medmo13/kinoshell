@@ -85,10 +85,25 @@ priv fn first_line_preview(text: str) -> str {
     ""
 }
 
+pub struct MarkRecord {
+    pub id: i64
+    pub frame_id: i64
+    pub ts_ms: i64
+    pub phase: str
+    pub exit_code: i64
+}
+
+pub struct ReplayFrame {
+    pub id: i64
+    pub ts_ms: i64
+    pub redacted: bool
+    pub screen_text: str
+}
+
 priv fn init_schema(mut db: bsqlite.Database) -> Result<(), str> needs { std.sys.Fs } {
-    let sql = "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);\nCREATE TABLE IF NOT EXISTS tracks (id INTEGER PRIMARY KEY, codec TEXT, width INTEGER, height INTEGER, rows INTEGER, cols INTEGER, cell_w INTEGER, cell_h INTEGER, config BLOB);\nCREATE TABLE IF NOT EXISTS frames (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER, cursor_row INTEGER, cursor_col INTEGER, redacted INTEGER, width INTEGER, height INTEGER, raw_bytes INTEGER, ffv1_packet BLOB, screen_text TEXT);\nCREATE VIRTUAL TABLE IF NOT EXISTS frames_fts USING fts5(screen_text, tokenize='unicode61');\n"
+    let sql = "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);\nCREATE TABLE IF NOT EXISTS tracks (id INTEGER PRIMARY KEY, codec TEXT, width INTEGER, height INTEGER, rows INTEGER, cols INTEGER, cell_w INTEGER, cell_h INTEGER, config BLOB);\nCREATE TABLE IF NOT EXISTS frames (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER, cursor_row INTEGER, cursor_col INTEGER, redacted INTEGER, width INTEGER, height INTEGER, raw_bytes INTEGER, ffv1_packet BLOB, screen_text TEXT);\nCREATE TABLE IF NOT EXISTS marks (id INTEGER PRIMARY KEY AUTOINCREMENT, frame_id INTEGER, ts_ms INTEGER, phase TEXT, exit_code INTEGER);\nCREATE VIRTUAL TABLE IF NOT EXISTS frames_fts USING fts5(screen_text, tokenize='unicode61');\n"
     let _ = db.exec(sql) catch {
-        e => return .Err("schema init failed"),
+        err => return .Err("schema init failed: $err"),
     }
     .Ok(())
 }
@@ -409,6 +424,82 @@ pub fn diff_frames(db_path: str, id_a: i64, id_b: i64) -> Result<str, str> needs
         }
     }
     .Ok(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+pub fn SessionWriter.push_mark(
+    mut w: SessionWriter,
+    frame_id: i64,
+    ts_ms: i64,
+    phase: str,
+    exit_code: i64,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        .Int(frame_id),
+        .Int(ts_ms),
+        text_param(phase),
+        .Int(exit_code),
+    ]
+    let res: Result<(), str> = try {
+        let _ = w.db.exec_params("INSERT INTO marks (frame_id, ts_ms, phase, exit_code) VALUES (?, ?, ?, ?)", params.view_of())?
+        .Ok(())
+    } catch {
+        err => .Err("failed to insert OSC 133 mark: $err"),
+    }
+    res
+}
+
+pub fn list_marks(db_path: str, nonzero_only: bool) -> Result<Vec<MarkRecord>, str> needs { std.sys.Fs } {
+    let db = bsqlite.Database.open(db_path) catch {
+        err => return .Err("cannot open '$db_path': $err"),
+    }
+    let res: Result<Vec<MarkRecord>, str> = try {
+        let sql = if nonzero_only {
+            "SELECT id, frame_id, ts_ms, phase, exit_code FROM marks WHERE phase = 'D' AND exit_code != 0 ORDER BY id"
+        } else {
+            "SELECT id, frame_id, ts_ms, phase, exit_code FROM marks ORDER BY id"
+        }
+        let rs = db.query(sql)?
+        let out: Vec<MarkRecord> = []
+        for i in 0u64..rs.rows.len() {
+            let rv: view bsqlite.OutRow = rs.rows[i]
+            out.push(MarkRecord {
+                id: val_to_i64(rv.vals[0].clone()),
+                frame_id: val_to_i64(rv.vals[1].clone()),
+                ts_ms: val_to_i64(rv.vals[2].clone()),
+                phase: val_to_str(rv.vals[3].clone()),
+                exit_code: val_to_i64(rv.vals[4].clone()),
+            })
+        }
+        .Ok(out)
+    } catch {
+        err => .Err("failed to read marks: $err"),
+    }
+    bsqlite.Database.close(move db)
+    res
+}
+
+pub fn list_replay_frames(db_path: str) -> Result<Vec<ReplayFrame>, str> needs { std.sys.Fs } {
+    let db = bsqlite.Database.open(db_path) catch {
+        err => return .Err("cannot open '$db_path': $err"),
+    }
+    let res: Result<Vec<ReplayFrame>, str> = try {
+        let rs = db.query("SELECT id, ts_ms, redacted, screen_text FROM frames ORDER BY id")?
+        let out: Vec<ReplayFrame> = []
+        for i in 0u64..rs.rows.len() {
+            let rv: view bsqlite.OutRow = rs.rows[i]
+            out.push(ReplayFrame {
+                id: val_to_i64(rv.vals[0].clone()),
+                ts_ms: val_to_i64(rv.vals[1].clone()),
+                redacted: val_to_i64(rv.vals[2].clone()) != 0i64,
+                screen_text: val_to_str(rv.vals[3].clone()),
+            })
+        }
+        .Ok(out)
+    } catch {
+        err => .Err("failed to load replay frames: $err"),
+    }
+    bsqlite.Database.close(move db)
+    res
 }
 
 pub fn run_sql_tsv(db_path: str, sql: str) -> Result<str, str> needs { std.sys.Fs } {

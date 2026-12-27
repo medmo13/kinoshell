@@ -5,8 +5,9 @@ A **SQL-queryable, lossless visual terminal flight recorder** written in pure Bl
 One single `.db` SQLite 3 file stores:
 - **Lossless RFC 9043 FFV1 v3.4 video frames** (`Rgb8`, slice CRC-32 verified) of every terminal update,
 - **SQLite FTS5 full-text search index** (`unicode61`) over rendered VT500 screen text,
+- **`OSC 133` semantic command-boundary marks** (`A`/`B`/`C`/`D`) indexed by exit code,
 - **Automatic POSIX password-prompt redaction** via `pty.LineMode.is_password_prompt`,
-- **Frame-to-frame screen diffs** and arbitrary **SQL queries** — with zero `ffmpeg`, zero `sqlite3`, and zero OBS.
+- **Frame-to-frame screen diffs**, terminal **`replay`**, **100% pure-Blood animated GIF89a export**, and arbitrary **SQL queries** — with zero `ffmpeg`, zero `sqlite3`, and zero OBS.
 
 <div align="center">
   <img src="assets/demo.gif" alt="KinoShell live PTY recording decoded from lossless FFV1 frames inside SQLite" width="85%" />
@@ -23,7 +24,7 @@ One single `.db` SQLite 3 file stores:
 ## Install (Linux x86-64)
 
 ```sh
-curl -fsSL https://github.com/medmo13/kinoshell/releases/download/v0.0.1/kinoshell-0.0.1-linux-x86_64.tar.gz | tar -xz
+curl -fsSL https://github.com/medmo13/kinoshell/releases/download/v0.0.2/kinoshell-0.0.2-linux-x86_64.tar.gz | tar -xz
 ./kinoshell --version
 ```
 
@@ -61,6 +62,16 @@ Recorded live from `bash examples/demo_session.sh` (`80×24` cells → `960×432
 # Export a single frame or diff any two frames
 ./kinoshell frame demo.db 8 -o panic.png
 ./kinoshell diff demo.db 2 8
+
+# List OSC 133 command-boundary marks (filter to failing commands with --nonzero)
+./kinoshell marks demo.db
+./kinoshell marks demo.db --nonzero --json
+
+# Replay the session in your terminal
+./kinoshell replay demo.db --speed 2.0
+
+# Export a looping animated GIF89a in 100% pure Blood (zero ffmpeg)
+./kinoshell gif demo.db -o demo.gif
 
 # Run arbitrary SQL directly against your recorded terminal session
 ./kinoshell sql demo.db "SELECT id, ts_ms, LENGTH(ffv1_packet) FROM frames ORDER BY id"

@@ -1,7 +1,7 @@
 /// kinoshell CLI — SQL-queryable lossless FFV1 visual terminal flight recorder in Blood.
 namespace kinoshell
 
-priv const VERSION: str = "kinoshell 0.0.1 (blood v0.0.22, pty + vt + ffv1 + bsqlite FTS5)"
+priv const VERSION: str = "kinoshell 0.0.2 (blood v0.0.22, pty + vt + ffv1 + bsqlite FTS5 + OSC 133 + GIF89a)"
 
 priv fn print_help() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("kinoshell — SQL-queryable lossless FFV1 visual terminal flight recorder\n")
@@ -11,6 +11,9 @@ priv fn print_help() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  kinoshell frame <session.db> <frame_id> -o <out.png>")
     std.sys.Stdio.eprintln("  kinoshell diff <session.db> <id_a> <id_b>")
     std.sys.Stdio.eprintln("  kinoshell info <session.db> [--json]")
+    std.sys.Stdio.eprintln("  kinoshell marks <session.db> [--nonzero] [--json]")
+    std.sys.Stdio.eprintln("  kinoshell replay <session.db> [--speed 1.0]")
+    std.sys.Stdio.eprintln("  kinoshell gif <session.db> -o <out.gif> [--max-delay-ms 1500]")
     std.sys.Stdio.eprintln("  kinoshell sql <session.db> <sql>")
     std.sys.Stdio.eprintln("  kinoshell --version | --help")
 }
@@ -129,9 +132,9 @@ priv fn run_rec(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cl
     }
 
     let buf = std.bytes.Bytes.with_capacity(65536u64)
+    let events: Vec<vt.Event> = []
     let last_redacted: bool = false
-    // Record initial frame (frame #1).
-    let _ = writer.push_frame(term, 0i64, false)
+    let last_fid: i64 = match writer.push_frame(term, 0i64, false) { .Ok(id) => id, .Err(_) => 1i64 }
     last_frame_ms = 0i64
 
     loop {
@@ -154,12 +157,32 @@ priv fn run_rec(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cl
             if !wr_stdout { break }
             if !is_pw {
                 term.feed(chunk)
+                events.clear()
+                term.drain_events(mut events)
+                for ei in 0u64..events.len() {
+                    if events[ei] is .PromptMark(pm) {
+                        let fid_now = match writer.push_frame(term, now_ms, false) { .Ok(id) => id, .Err(_) => last_fid }
+                        last_fid = fid_now
+                        last_frame_ms = now_ms
+                        term.clear_dirty()
+                        pending_dirty = false
+                        match pm {
+                            .PromptStart => { let _ = writer.push_mark(last_fid, now_ms, "A", 0i64) },
+                            .CommandStart => { let _ = writer.push_mark(last_fid, now_ms, "B", 0i64) },
+                            .CommandExecuted => { let _ = writer.push_mark(last_fid, now_ms, "C", 0i64) },
+                            .CommandEnd { exit_code } => {
+                                let ec: i64 = match exit_code { .Some(c) => c.to_i64(), .None => -1i64 }
+                                let _ = writer.push_mark(last_fid, now_ms, "D", ec)
+                            },
+                        }
+                    }
+                }
             }
             pending_dirty = true
             last_redacted = is_pw
             if term.has_dirty() || is_pw {
                 if now_ms - last_frame_ms >= min_interval_ms {
-                    let _ = writer.push_frame(term, now_ms, is_pw)
+                    last_fid = match writer.push_frame(term, now_ms, is_pw) { .Ok(id) => id, .Err(_) => last_fid }
                     term.clear_dirty()
                     last_frame_ms = now_ms
                     pending_dirty = false
@@ -168,7 +191,7 @@ priv fn run_rec(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cl
         } else if pty.Pty.is_eof(p) {
             break
         } else if pending_dirty && (now_ms - last_frame_ms >= min_interval_ms) {
-            let _ = writer.push_frame(term, now_ms, last_redacted)
+            last_fid = match writer.push_frame(term, now_ms, last_redacted) { .Ok(id) => id, .Err(_) => last_fid }
             term.clear_dirty()
             last_frame_ms = now_ms
             pending_dirty = false
@@ -330,6 +353,116 @@ priv fn run_diff(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
+priv fn run_marks(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 1u64 {
+        std.sys.Stdio.eprintln("usage: kinoshell marks <session.db> [--nonzero] [--json]")
+        return 2u8
+    }
+    let db_path = args[0].clone()
+    let nonzero_only: bool = false
+    let as_json: bool = false
+    for i in 1u64..args.len() {
+        if args[i] == "--nonzero" { nonzero_only = true }
+        else if args[i] == "--json" { as_json = true }
+    }
+    let marks = match kinoshell.core.list_marks(db_path, nonzero_only) {
+        .Ok(m) => m,
+        .Err(msg) => { std.sys.Stdio.eprintln("kinoshell: $msg"); return 1u8 },
+    }
+    let out = std.bytes.Bytes.new()
+    if as_json { out.push_str("[\n") }
+    for i in 0u64..marks.len() {
+        let m: view kinoshell.core.MarkRecord = marks[i]
+        if as_json {
+            let comma = if i + 1u64 < marks.len() { "," } else { "" }
+            out.push_str("  {\"id\":${m.id},\"frame_id\":${m.frame_id},\"ts_ms\":${m.ts_ms},\"phase\":\"${m.phase}\",\"exit_code\":${m.exit_code}}$comma\n")
+        } else {
+            if m.phase == "D" {
+                out.push_str("mark #${m.id}  frame #${m.frame_id}  t=${m.ts_ms}ms  OSC133;D  exit=${m.exit_code}\n")
+            } else {
+                out.push_str("mark #${m.id}  frame #${m.frame_id}  t=${m.ts_ms}ms  OSC133;${m.phase}\n")
+            }
+        }
+    }
+    if as_json { out.push_str("]\n") }
+    write_stdout(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+priv fn run_replay(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if args.len() < 1u64 {
+        std.sys.Stdio.eprintln("usage: kinoshell replay <session.db> [--speed 1.0]")
+        return 2u8
+    }
+    let db_path = args[0].clone()
+    let speed: f64 = 1.0
+    let i: u64 = 1u64
+    while i < args.len() {
+        if args[i] == "--speed" && i + 1u64 < args.len() {
+            speed = std.num.parse_f64(args[i + 1u64]) catch {
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("kinoshell: invalid --speed '${args[i + 1u64]}'"); return 2u8 },
+            }
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    if speed <= 0.05 { speed = 1.0 }
+    let frames = match kinoshell.core.list_replay_frames(db_path) {
+        .Ok(f) => f,
+        .Err(msg) => { std.sys.Stdio.eprintln("kinoshell: $msg"); return 1u8 },
+    }
+    for idx in 0u64..frames.len() {
+        let f: view kinoshell.core.ReplayFrame = frames[idx]
+        if idx > 0u64 {
+            let dt = f.ts_ms - frames[idx - 1u64].ts_ms
+            if dt > 0i64 {
+                let scaled = (dt.to_f64() / speed).to_i64()
+                let wait_ms = std.num.clamp<i64>(scaled, 10i64, 1500i64)
+                std.time.sleep(std.time.millis(wait_ms))
+            }
+        }
+        let body = if f.redacted { "[REDACTED: PASSWORD PROMPT]" } else { f.screen_text }
+        let _ = write_stdout("\x1b[2J\x1b[H$body\n")
+    }
+    0u8
+}
+
+priv fn run_gif(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 1u64 {
+        std.sys.Stdio.eprintln("usage: kinoshell gif <session.db> -o <out.gif> [--max-delay-ms 1500]")
+        return 2u8
+    }
+    let db_path = args[0].clone()
+    let out_path: str = "demo.gif"
+    let max_delay_ms: i64 = 1500i64
+    let i: u64 = 1u64
+    while i < args.len() {
+        if (args[i] == "-o" || args[i] == "--output") && i + 1u64 < args.len() {
+            out_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if args[i] == "--max-delay-ms" && i + 1u64 < args.len() {
+            max_delay_ms = std.num.parse_i64(args[i + 1u64]) catch {
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("kinoshell: invalid --max-delay-ms"); return 2u8 },
+                std.Overflow { .. } => { std.sys.Stdio.eprintln("kinoshell: --max-delay-ms out of range"); return 2u8 },
+            }
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    let gif_bytes = match kinoshell.core.export_session_gif(db_path, max_delay_ms) {
+        .Ok(g) => g,
+        .Err(msg) => { std.sys.Stdio.eprintln("kinoshell: $msg"); return 1u8 },
+    }
+    let wr_ok = try { std.sys.Fs.write(out_path, gif_bytes)?; true } catch { std.sys.IoError { .. } => false }
+    if !wr_ok {
+        std.sys.Stdio.eprintln("kinoshell: failed to write '$out_path'")
+        return 1u8
+    }
+    std.sys.Stdio.eprintln("kinoshell: exported animated GIF89a -> '$out_path' (${gif_bytes.len()} bytes, pure Blood)")
+    0u8
+}
+
 priv fn run_sql(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if args.len() < 2u64 {
         std.sys.Stdio.eprintln("usage: kinoshell sql <session.db> <sql>")
@@ -368,6 +501,12 @@ pub fn main() -> u8 {
             run_diff(rest.view_of())
         } else if sub == "info" || sub == "stat" {
             run_info(rest.view_of())
+        } else if sub == "marks" {
+            run_marks(rest.view_of())
+        } else if sub == "replay" {
+            run_replay(rest.view_of())
+        } else if sub == "gif" {
+            run_gif(rest.view_of())
         } else if sub == "sql" {
             run_sql(rest.view_of())
         } else {

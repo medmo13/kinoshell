@@ -1,0 +1,132 @@
+/// 100% pure-Blood animated GIF89a exporter stitching FFV1-decoded frames via `image.gif_encode`.
+/// Zero ffmpeg, zero C, zero Python. Each frame keeps its own Local Color Table for exact colors.
+namespace kinoshell.core
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+/// Extracts `(bits, color_table_bytes, image_data_from_lzw_min_to_before_trailer)` from a single-frame `image.gif_encode` buffer.
+priv fn split_single_gif(g: [u8]) -> Result<(u8, u64, u64, u64), str> {
+    if g.len() < 30u64 { return .Err("encoded GIF frame too short") }
+    if g[0] != 'G' || g[1] != 'I' || g[2] != 'F' || g[3] != '8' || g[4] != '9' || g[5] != 'a' {
+        return .Err("encoded GIF missing GIF89a header")
+    }
+    let packed = g[10]
+    if (packed & 0x80u8) == 0u8 { return .Err("encoded GIF missing global color table") }
+    let bits: u8 = (packed & 0x07u8) + 1u8
+    let tbl_start: u64 = 13u64
+    let tbl_len: u64 = (1u64 << bits.to_u64()) * 3u64
+    let pos: u64 = tbl_start + tbl_len
+    if pos >= g.len() { return .Err("truncated GIF color table") }
+    // Skip any Graphic Control Extension block if present.
+    if g[pos] == 0x21u8 && pos + 1u64 < g.len() && g[pos + 1u64] == 0xF9u8 {
+        pos += 8u64
+    }
+    if pos + 10u64 >= g.len() || g[pos] != 0x2Cu8 {
+        return .Err("missing GIF image descriptor")
+    }
+    let lzw_start: u64 = pos + 10u64
+    let lzw_end: u64 = g.len() - 1u64
+    if lzw_end <= lzw_start || g[lzw_end] != 0x3Bu8 {
+        return .Err("missing GIF trailer")
+    }
+    .Ok((bits, tbl_start, tbl_len, lzw_start))
+}
+
+/// Exports all frames in `db_path` as a looping animated GIF89a using pure-Blood FFV1 decode + LZW encode.
+pub fn export_session_gif(db_path: str, max_delay_ms: i64) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let db = bsqlite.Database.open(db_path) catch {
+        err => return .Err("cannot open '$db_path': $err"),
+    }
+    let fetched: Result<(u64, u64, Vec<u8>, Vec<i64>, Vec<Vec<u8>>), str> = try {
+        let tr = db.query("SELECT width, height, config FROM tracks WHERE id = 1")?
+        if tr.rows.len() == 0u64 {
+            .Err("missing track metadata")
+        } else {
+            let w = val_to_i64(tr.rows[0].vals[0].clone()).to_u64()
+            let h = val_to_i64(tr.rows[0].vals[1].clone()).to_u64()
+            let cfg = val_to_bytes(tr.rows[0].vals[2].clone())
+            let fr = db.query("SELECT ts_ms, ffv1_packet FROM frames ORDER BY id")?
+            let ts_list: Vec<i64> = []
+            let pkts: Vec<Vec<u8>> = []
+            for i in 0u64..fr.rows.len() {
+                ts_list.push(val_to_i64(fr.rows[i].vals[0].clone()))
+                pkts.push(val_to_bytes(fr.rows[i].vals[1].clone()))
+            }
+            .Ok((w, h, cfg, ts_list, pkts))
+        }
+    } catch {
+        err => .Err("failed reading frames for GIF export: $err"),
+    }
+    bsqlite.Database.close(move db)
+
+    let (w, h, cfg, ts_list, pkts) = match fetched {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    }
+    if pkts.len() == 0u64 {
+        return .Err("session contains 0 frames")
+    }
+    let dec = ffv1.Decoder.new(ffv1.Size { width: w, height: h }, cfg.view_of()) catch {
+        err => return .Err("FFV1 decoder init failed: $err"),
+    }
+
+    let out: Vec<u8> = Vec.with_capacity_u8(65536u64)
+    // GIF89a header + Logical Screen Descriptor (no Global Color Table; each frame carries a Local Color Table).
+    out.push_bytes(b"GIF89a")
+    push_u16_le(mut out, w.to_u16())
+    push_u16_le(mut out, h.to_u16())
+    out.push(0x70u8) // no GCT, 8-bit color resolution
+    out.push(0u8)
+    out.push(0u8)
+
+    // NETSCAPE2.0 infinite loop application extension.
+    out.push_bytes(b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00")
+
+    let max_cs: i64 = std.num.max<i64>(10i64, max_delay_ms / 10i64)
+    for i in 0u64..pkts.len() {
+        let rgb = dec.decode(pkts[i].view_of()) catch {
+            err => return .Err("FFV1 decode failed on frame #${i + 1u64}: $err"),
+        }
+        let rgba = rgb8_to_rgba8(rgb.view_of(), w, h)
+        let img = image.Image {
+            w: w.to_u32(),
+            h: h.to_u32(),
+            pixels: move rgba,
+        }
+        let single = image.gif_encode(img) catch {
+            err => return .Err("GIF89a encode failed on frame #${i + 1u64}: $err"),
+        }
+        let (bits, tbl_start, tbl_len, lzw_start) = match split_single_gif(single.view_of()) {
+            .Ok(x) => x,
+            .Err(m) => return .Err(m),
+        }
+        let delay_cs: i64 = if i + 1u64 < ts_list.len() {
+            let dt = (ts_list[i + 1u64] - ts_list[i]) / 10i64
+            std.num.clamp<i64>(dt, 10i64, max_cs)
+        } else {
+            160i64
+        }
+        // Graphic Control Extension: disposal=1 (keep frame), no transparency.
+        out.push(0x21u8)
+        out.push(0xF9u8)
+        out.push(0x04u8)
+        out.push(0x04u8)
+        push_u16_le(mut out, delay_cs.to_u16())
+        out.push(0x00u8)
+        out.push(0x00u8)
+        // Image Descriptor with Local Color Table flag set.
+        out.push(0x2Cu8)
+        push_u16_le(mut out, 0u16)
+        push_u16_le(mut out, 0u16)
+        push_u16_le(mut out, w.to_u16())
+        push_u16_le(mut out, h.to_u16())
+        out.push(0x80u8 | (bits - 1u8))
+        out.push_bytes(single.view_of()[tbl_start..tbl_start + tbl_len])
+        out.push_bytes(single.view_of()[lzw_start..single.len() - 1u64])
+    }
+    out.push(0x3Bu8)
+    .Ok(move out)
+}

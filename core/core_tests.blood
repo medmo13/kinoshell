@@ -82,3 +82,50 @@ test "sqlite fts5 write query png export and diff" {
         assert diff_txt.contains("+ ERROR: panic at parser.blood:42")
     }
 }
+
+test "osc 133 prompt marks and pure blood gif89a export" {
+    provide { std.sys.MemFs } {
+        let db_path = "/session_v2.db"
+        let wr = SessionWriter.create(db_path, "marks-demo", 12u64, 40u64, DEFAULT_CELL_W, DEFAULT_CELL_H)
+        let .Ok(w) = wr else { assert false; return }
+
+        let t1 = vt.Terminal.new(12u64, 40u64)
+        t1.feed_str("\x1b]133;A\x07$ step1\x1b]133;C\x07\r\n\x1b[32mOK\x1b[0m\x1b]133;D;0\x07\r\n")
+        let evs: Vec<vt.Event> = []
+        t1.drain_events(mut evs)
+        let fid1 = match w.push_frame(t1, 0i64, false) { .Ok(id) => id, .Err(_) => { assert false; return } }
+        for ei in 0u64..evs.len() {
+            if evs[ei] is .PromptMark(pm) {
+                match pm {
+                    .PromptStart => { let _ = w.push_mark(fid1, 0i64, "A", 0i64) },
+                    .CommandStart => { let _ = w.push_mark(fid1, 0i64, "B", 0i64) },
+                    .CommandExecuted => { let _ = w.push_mark(fid1, 0i64, "C", 0i64) },
+                    .CommandEnd { exit_code } => {
+                        let ec: i64 = match exit_code { .Some(c) => c.to_i64(), .None => -1i64 }
+                        let _ = w.push_mark(fid1, 0i64, "D", ec)
+                    },
+                }
+            }
+        }
+
+        let t2 = vt.Terminal.new(12u64, 40u64)
+        t2.feed_str("\x1b]133;A\x07$ step2\x1b]133;C\x07\r\n\x1b[31mFAIL\x1b[0m\x1b]133;D;2\x07\r\n")
+        let fid2 = match w.push_frame(t2, 300i64, false) { .Ok(id) => id, .Err(_) => { assert false; return } }
+        let _ = w.push_mark(fid2, 300i64, "D", 2i64)
+        let fin = w.finish(2i64, 500i64)
+        assert fin.is_ok()
+
+        let all_m = match list_marks(db_path, false) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert all_m.len() >= 4u64
+        let bad_m = match list_marks(db_path, true) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert bad_m.len() == 1u64
+        assert bad_m[0].exit_code == 2i64
+        assert bad_m[0].frame_id == fid2
+
+        let gif_bytes = match export_session_gif(db_path, 1500i64) { .Ok(g) => g, .Err(_) => { assert false; return } }
+        assert gif_bytes.len() > 100u64
+        assert gif_bytes[0] == 'G' && gif_bytes[1] == 'I' && gif_bytes[2] == 'F'
+        assert gif_bytes[3] == '8' && gif_bytes[4] == '9' && gif_bytes[5] == 'a'
+        assert gif_bytes[gif_bytes.len() - 1u64] == 0x3Bu8
+    }
+}

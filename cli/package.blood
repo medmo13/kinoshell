@@ -1,6 +1,6 @@
 Package {
     name: "kinoshell"
-    version: "0.0.1"
+    version: "0.0.2"
     entry: "kinoshell.main"
     ffi: Ffi { symbols: ["blood_pty_*"] }
     deps: [

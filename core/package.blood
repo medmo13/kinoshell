@@ -1,6 +1,6 @@
 Package {
     name: "kinoshell.core"
-    version: "0.0.1"
+    version: "0.0.2"
     caps: [.Clock, .Fs, .Stdio]
     test_caps: [.Clock, .Fs, .Stdio, .Env]
     deps: [
