@@ -1,0 +1,13 @@
+Package {
+    name: "kinoshell.core"
+    version: "0.0.1"
+    caps: [.Clock, .Fs, .Stdio]
+    test_caps: [.Clock, .Fs, .Stdio, .Env]
+    deps: [
+        Dep { name: "ui.tokens", caps: [] }
+        Dep { name: "vt", caps: [] }
+        Dep { name: "ffv1", caps: [] }
+        Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "image", caps: [] }
+    ]
+}

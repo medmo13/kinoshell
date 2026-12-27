@@ -1,0 +1,14 @@
+Package {
+    name: "kinoshell"
+    version: "0.0.1"
+    entry: "kinoshell.main"
+    ffi: Ffi { symbols: ["blood_pty_*"] }
+    deps: [
+        Dep { name: "kinoshell.core", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "pty", allow_ffi: true }
+        Dep { name: "vt", caps: [] }
+        Dep { name: "ffv1", caps: [] }
+        Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "image", caps: [] }
+    ]
+}

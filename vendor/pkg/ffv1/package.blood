@@ -1,0 +1,5 @@
+Package {
+    name: "ffv1"
+    src: "."
+    caps: []
+}

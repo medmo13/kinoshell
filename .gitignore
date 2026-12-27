@@ -1,0 +1,7 @@
+.blood/
+out/
+kinoshell
+*.o
+*.db
+*.db-wal
+*.db-shm

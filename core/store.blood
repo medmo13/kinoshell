@@ -1,0 +1,435 @@
+/// SQLite 3 + FTS5 + RFC 9043 FFV1 session store backed by pure-Blood `bsqlite` and `ffv1`.
+namespace kinoshell.core
+
+pub struct SessionWriter {
+    priv db: bsqlite.Database
+    priv encoder: ffv1.Encoder
+    priv packet_buf: Vec<u8>
+    priv cell_w: u64
+    priv cell_h: u64
+    priv width: u64
+    priv height: u64
+    priv frame_count: u64 = 0u64
+    priv redacted_count: u64 = 0u64
+    priv total_raw_bytes: u64 = 0u64
+    priv total_ffv1_bytes: u64 = 0u64
+}
+
+pub struct FrameHit {
+    pub id: i64
+    pub ts_ms: i64
+    pub ffv1_bytes: u64
+    pub redacted: bool
+    pub preview: str
+}
+
+pub struct SessionInfo {
+    pub command: str
+    pub width: u64
+    pub height: u64
+    pub rows: u64
+    pub cols: u64
+    pub cell_w: u64
+    pub cell_h: u64
+    pub frame_count: u64
+    pub redacted_count: u64
+    pub total_raw_bytes: u64
+    pub total_ffv1_bytes: u64
+    pub exit_code: i64
+    pub duration_ms: i64
+}
+
+priv fn val_to_i64(v: bsqlite.OwnedVal) -> i64 {
+    match v {
+        .Int(n) => n,
+        .Real(f) => f.to_i64(),
+        _ => 0i64,
+    }
+}
+
+priv fn val_to_str(v: bsqlite.OwnedVal) -> str {
+    match v {
+        .Text(bs) => std.text.from_utf8_slice(bs.view_of()) catch {
+            std.Malformed { .. } => "<invalid-utf8>",
+        },
+        .Int(n) => "$n",
+        .Real(f) => "$f",
+        .Null => "",
+        .Blob(bs) => "<blob ${bs.len()}B>",
+    }
+}
+
+priv fn val_to_bytes(v: bsqlite.OwnedVal) -> Vec<u8> {
+    match v {
+        .Blob(bs) => bs.clone(),
+        .Text(bs) => bs.clone(),
+        _ => [],
+    }
+}
+
+priv fn text_param(s: str) -> bsqlite.OwnedVal {
+    .Text(std.bytes.of_str(s))
+}
+
+priv fn first_line_preview(text: str) -> str {
+    let lines = text.lines()
+    for i in 0u64..lines.len() {
+        let t = lines[i].trim()
+        if !t.is_empty() {
+            if t.len() > 80u64 {
+                return t[0u64..80u64].clone()
+            }
+            return t
+        }
+    }
+    ""
+}
+
+priv fn init_schema(mut db: bsqlite.Database) -> Result<(), str> needs { std.sys.Fs } {
+    let sql = "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);\nCREATE TABLE IF NOT EXISTS tracks (id INTEGER PRIMARY KEY, codec TEXT, width INTEGER, height INTEGER, rows INTEGER, cols INTEGER, cell_w INTEGER, cell_h INTEGER, config BLOB);\nCREATE TABLE IF NOT EXISTS frames (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER, cursor_row INTEGER, cursor_col INTEGER, redacted INTEGER, width INTEGER, height INTEGER, raw_bytes INTEGER, ffv1_packet BLOB, screen_text TEXT);\nCREATE VIRTUAL TABLE IF NOT EXISTS frames_fts USING fts5(screen_text, tokenize='unicode61');\n"
+    let _ = db.exec(sql) catch {
+        e => return .Err("schema init failed"),
+    }
+    .Ok(())
+}
+
+pub fn SessionWriter.create(
+    path: str,
+    command: str,
+    rows: u64,
+    cols: u64,
+    cell_w: u64,
+    cell_h: u64,
+) -> Result<SessionWriter, str> needs { std.sys.Fs } {
+    let width = cols * cell_w
+    let height = rows * cell_h
+    let sz = ffv1.Size { width, height }
+    let enc = ffv1.Encoder.new(sz, ffv1.EncoderOptions {
+        format: .Rgb8,
+        cols: 2u64,
+        rows: 2u64,
+        crc: true,
+        gop: 1u64,
+    }) catch {
+        _ => return .Err("failed to initialize FFV1 encoder (${width}x${height})"),
+    }
+    let cfg_blob = enc.configuration()
+
+    let db = bsqlite.Database.open_rw(path) catch {
+        _ => return .Err("failed to open session database '$path'"),
+    }
+    let sc = init_schema(mut db)
+    if sc is .Err(msg) {
+        bsqlite.Database.close(move db)
+        return .Err(msg)
+    }
+
+    let track_res: Result<(), str> = try {
+        let p_track: Vec<bsqlite.OwnedVal> = [
+            .Int(1i64),
+            text_param("ffv1-v3.4-rgb8-crc32"),
+            .Int(width.to_i64()),
+            .Int(height.to_i64()),
+            .Int(rows.to_i64()),
+            .Int(cols.to_i64()),
+            .Int(cell_w.to_i64()),
+            .Int(cell_h.to_i64()),
+            .Blob(cfg_blob),
+        ]
+        let _ = db.exec_params("INSERT OR REPLACE INTO tracks (id, codec, width, height, rows, cols, cell_w, cell_h, config) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", p_track.view_of())?
+        let p_cmd: Vec<bsqlite.OwnedVal> = [text_param("command"), text_param(command)]
+        let _ = db.exec_params("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", p_cmd.view_of())?
+        let p_fmt: Vec<bsqlite.OwnedVal> = [text_param("format"), text_param("kinoshell-v1")]
+        let _ = db.exec_params("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", p_fmt.view_of())?
+        .Ok(())
+    } catch {
+        err => .Err("failed to write track metadata: $err"),
+    }
+    if track_res is .Err(msg) {
+        bsqlite.Database.close(move db)
+        return .Err(msg)
+    }
+
+    .Ok(SessionWriter {
+        db: move db,
+        encoder: move enc,
+        packet_buf: Vec.with_capacity<u8>(65536u64),
+        cell_w,
+        cell_h,
+        width,
+        height,
+    })
+}
+
+pub fn SessionWriter.push_frame(
+    mut w: SessionWriter,
+    term: vt.Terminal,
+    ts_ms: i64,
+    redacted: bool,
+) -> Result<i64, str> needs { std.sys.Fs } {
+    let rgb = rasterize_terminal_rgb8(term, w.cell_w, w.cell_h, redacted)
+    let raw_len = rgb.len()
+    w.encoder.encode_into(rgb.view_of(), mut w.packet_buf) catch {
+        _ => return .Err("FFV1 encode failed"),
+    }
+    let pkt_len = w.packet_buf.len()
+    let pkt_copy = w.packet_buf.clone()
+    let screen_txt: str = if redacted { "[REDACTED]" } else { capture_screen_text(term) }
+    let cur = term.cursor()
+    let red_flag: i64 = if redacted { 1i64 } else { 0i64 }
+
+    let params: Vec<bsqlite.OwnedVal> = [
+        .Int(ts_ms),
+        .Int(cur.row.to_i64()),
+        .Int(cur.col.to_i64()),
+        .Int(red_flag),
+        .Int(w.width.to_i64()),
+        .Int(w.height.to_i64()),
+        .Int(raw_len.to_i64()),
+        .Blob(pkt_copy),
+        text_param(screen_txt),
+    ]
+    let fid = try {
+        let _ = w.db.exec_params("INSERT INTO frames (ts_ms, cursor_row, cursor_col, redacted, width, height, raw_bytes, ffv1_packet, screen_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", params.view_of())?
+        let id = w.db.last_insert_rowid()
+        let fts_params: Vec<bsqlite.OwnedVal> = [.Int(id), text_param(screen_txt)]
+        let _ = w.db.exec_params("INSERT INTO frames_fts (rowid, screen_text) VALUES (?, ?)", fts_params.view_of())?
+        id
+    } catch {
+        _ => return .Err("failed to insert frame into sqlite"),
+    }
+    w.frame_count += 1u64
+    if redacted { w.redacted_count += 1u64 }
+    w.total_raw_bytes += raw_len
+    w.total_ffv1_bytes += pkt_len
+    .Ok(fid)
+}
+
+pub fn SessionWriter.finish(move w: SessionWriter, exit_code: i64, duration_ms: i64) -> Result<(), str> needs { std.sys.Fs } {
+    let p_exit: Vec<bsqlite.OwnedVal> = [text_param("exit_code"), text_param("$exit_code")]
+    let p_dur: Vec<bsqlite.OwnedVal> = [text_param("duration_ms"), text_param("$duration_ms")]
+    let p_cnt: Vec<bsqlite.OwnedVal> = [text_param("frame_count"), text_param("${w.frame_count}")]
+    let res: Result<(), str> = try {
+        let _ = w.db.exec_params("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", p_exit.view_of())?
+        let _ = w.db.exec_params("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", p_dur.view_of())?
+        let _ = w.db.exec_params("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", p_cnt.view_of())?
+        .Ok(())
+    } catch {
+        err => .Err("failed to save final metadata: $err"),
+    }
+    bsqlite.Database.close(move w.db)
+    res
+}
+
+pub fn session_info(db_path: str) -> Result<SessionInfo, str> needs { std.sys.Fs } {
+    let db = bsqlite.Database.open(db_path) catch {
+        _ => return .Err("cannot open '$db_path'"),
+    }
+    let res: Result<SessionInfo, str> = try {
+        let info = SessionInfo {
+            command: "",
+            width: 0u64,
+            height: 0u64,
+            rows: 0u64,
+            cols: 0u64,
+            cell_w: DEFAULT_CELL_W,
+            cell_h: DEFAULT_CELL_H,
+            frame_count: 0u64,
+            redacted_count: 0u64,
+            total_raw_bytes: 0u64,
+            total_ffv1_bytes: 0u64,
+            exit_code: 0i64,
+            duration_ms: 0i64,
+        }
+        let mr = db.query("SELECT key, value FROM meta")?
+        for i in 0u64..mr.rows.len() {
+            let k = val_to_str(mr.rows[i].vals[0].clone())
+            let v = val_to_str(mr.rows[i].vals[1].clone())
+            if k == "command" {
+                info.command = v
+            } else if k == "exit_code" {
+                info.exit_code = std.num.parse_i64(v) catch {
+                    std.Malformed { .. } => 0i64,
+                    std.Overflow { .. } => 0i64,
+                }
+            } else if k == "duration_ms" {
+                info.duration_ms = std.num.parse_i64(v) catch {
+                    std.Malformed { .. } => 0i64,
+                    std.Overflow { .. } => 0i64,
+                }
+            }
+        }
+        let tr = db.query("SELECT width, height, rows, cols, cell_w, cell_h FROM tracks WHERE id = 1")?
+        if tr.rows.len() > 0u64 {
+            info.width = val_to_i64(tr.rows[0].vals[0].clone()).to_u64()
+            info.height = val_to_i64(tr.rows[0].vals[1].clone()).to_u64()
+            info.rows = val_to_i64(tr.rows[0].vals[2].clone()).to_u64()
+            info.cols = val_to_i64(tr.rows[0].vals[3].clone()).to_u64()
+            info.cell_w = val_to_i64(tr.rows[0].vals[4].clone()).to_u64()
+            info.cell_h = val_to_i64(tr.rows[0].vals[5].clone()).to_u64()
+        }
+        let fr = db.query("SELECT COUNT(*), COALESCE(SUM(redacted), 0), COALESCE(SUM(raw_bytes), 0), COALESCE(SUM(LENGTH(ffv1_packet)), 0) FROM frames")?
+        if fr.rows.len() > 0u64 {
+            info.frame_count = val_to_i64(fr.rows[0].vals[0].clone()).to_u64()
+            info.redacted_count = val_to_i64(fr.rows[0].vals[1].clone()).to_u64()
+            info.total_raw_bytes = val_to_i64(fr.rows[0].vals[2].clone()).to_u64()
+            info.total_ffv1_bytes = val_to_i64(fr.rows[0].vals[3].clone()).to_u64()
+        }
+        .Ok(info)
+    } catch {
+        _ => .Err("failed to inspect session metadata"),
+    }
+    bsqlite.Database.close(move db)
+    res
+}
+
+pub fn query_fts(db_path: str, match_expr: str) -> Result<Vec<FrameHit>, str> needs { std.sys.Fs } {
+    let db = bsqlite.Database.open(db_path) catch {
+        _ => return .Err("cannot open '$db_path'"),
+    }
+    let res: Result<Vec<FrameHit>, str> = try {
+        let params: Vec<bsqlite.OwnedVal> = [text_param(match_expr)]
+        let rs = db.query_params(
+            "SELECT f.id, f.ts_ms, LENGTH(f.ffv1_packet), f.redacted, f.screen_text FROM frames f JOIN frames_fts s ON s.rowid = f.id WHERE frames_fts MATCH ? ORDER BY f.id",
+            params.view_of(),
+        )?
+        let hits: Vec<FrameHit> = []
+        for i in 0u64..rs.rows.len() {
+            let rv: view bsqlite.OutRow = rs.rows[i]
+            let txt = val_to_str(rv.vals[4].clone())
+            hits.push(FrameHit {
+                id: val_to_i64(rv.vals[0].clone()),
+                ts_ms: val_to_i64(rv.vals[1].clone()),
+                ffv1_bytes: val_to_i64(rv.vals[2].clone()).to_u64(),
+                redacted: val_to_i64(rv.vals[3].clone()) != 0i64,
+                preview: first_line_preview(txt),
+            })
+        }
+        .Ok(hits)
+    } catch {
+        _ => .Err("FTS5 query failed for '$match_expr'"),
+    }
+    bsqlite.Database.close(move db)
+    res
+}
+
+pub fn decode_frame_png(db_path: str, frame_id: i64) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let db = bsqlite.Database.open(db_path) catch {
+        _ => return .Err("cannot open '$db_path'"),
+    }
+    let fetched: Result<(u64, u64, Vec<u8>, Vec<u8>), str> = try {
+        let tr = db.query("SELECT width, height, config FROM tracks WHERE id = 1")?
+        if tr.rows.len() == 0u64 {
+            .Err("missing track metadata")
+        } else {
+            let w = val_to_i64(tr.rows[0].vals[0].clone()).to_u64()
+            let h = val_to_i64(tr.rows[0].vals[1].clone()).to_u64()
+            let cfg = val_to_bytes(tr.rows[0].vals[2].clone())
+            let params: Vec<bsqlite.OwnedVal> = [.Int(frame_id)]
+            let fr = db.query_params("SELECT ffv1_packet FROM frames WHERE id = ?", params.view_of())?
+            if fr.rows.len() == 0u64 {
+                .Err("frame #$frame_id not found")
+            } else {
+                let pkt = val_to_bytes(fr.rows[0].vals[0].clone())
+                .Ok((w, h, cfg, pkt))
+            }
+        }
+    } catch {
+        _ => .Err("failed reading frame #$frame_id from sqlite"),
+    }
+    bsqlite.Database.close(move db)
+    let .Ok((w, h, cfg, pkt)) = fetched else {
+        if fetched is .Err(msg) { return .Err(msg) }
+        return .Err("failed reading frame #$frame_id")
+    }
+    let dec = ffv1.Decoder.new(ffv1.Size { width: w, height: h }, cfg.view_of()) catch {
+        _ => return .Err("FFV1 decoder init failed"),
+    }
+    let rgb = dec.decode(pkt.view_of()) catch {
+        _ => return .Err("FFV1 CRC-32 or packet decode failed on frame #$frame_id"),
+    }
+    let rgba = rgb8_to_rgba8(rgb.view_of(), w, h)
+    let png = image.png_encode(image.Image {
+        w: w.to_u32(),
+        h: h.to_u32(),
+        pixels: move rgba,
+    }) catch {
+        _ => return .Err("PNG encoding failed"),
+    }
+    .Ok(move png)
+}
+
+pub fn frame_text(db_path: str, frame_id: i64) -> Result<str, str> needs { std.sys.Fs } {
+    let db = bsqlite.Database.open(db_path) catch {
+        _ => return .Err("cannot open '$db_path'"),
+    }
+    let res: Result<str, str> = try {
+        let params: Vec<bsqlite.OwnedVal> = [.Int(frame_id)]
+        let fr = db.query_params("SELECT screen_text FROM frames WHERE id = ?", params.view_of())?
+        if fr.rows.len() == 0u64 {
+            .Err("frame #$frame_id not found")
+        } else {
+            .Ok(val_to_str(fr.rows[0].vals[0].clone()))
+        }
+    } catch {
+        _ => .Err("failed reading screen_text for frame #$frame_id"),
+    }
+    bsqlite.Database.close(move db)
+    res
+}
+
+pub fn diff_frames(db_path: str, id_a: i64, id_b: i64) -> Result<str, str> needs { std.sys.Fs } {
+    let a = match frame_text(db_path, id_a) { .Ok(s) => s, .Err(e) => return .Err(e) }
+    let b = match frame_text(db_path, id_b) { .Ok(s) => s, .Err(e) => return .Err(e) }
+    let la = a.lines()
+    let lb = b.lines()
+    let n = std.num.max<u64>(la.len(), lb.len())
+    let out = std.bytes.Bytes.new()
+    out.push_str("--- frame #$id_a\n+++ frame #$id_b\n")
+    for i in 0u64..n {
+        let sa = if i < la.len() { la[i] } else { "" }
+        let sb = if i < lb.len() { lb[i] } else { "" }
+        if sa == sb {
+            if !sa.is_empty() {
+                out.push_str("  ")
+                out.push_str(sa)
+                out.push_byte('\n')
+            }
+        } else {
+            if i < la.len() {
+                out.push_str("- ")
+                out.push_str(sa)
+                out.push_byte('\n')
+            }
+            if i < lb.len() {
+                out.push_str("+ ")
+                out.push_str(sb)
+                out.push_byte('\n')
+            }
+        }
+    }
+    .Ok(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+pub fn run_sql_tsv(db_path: str, sql: str) -> Result<str, str> needs { std.sys.Fs } {
+    let db = bsqlite.Database.open(db_path) catch {
+        _ => return .Err("cannot open '$db_path'"),
+    }
+    let res: Result<str, str> = try {
+        let rs = db.query(sql)?
+        let out = std.bytes.Bytes.new()
+        for r in 0u64..rs.rows.len() {
+            let rv: view bsqlite.OutRow = rs.rows[r]
+            for c in 0u64..rv.vals.len() {
+                if c > 0u64 { out.push_byte('\t') }
+                out.push_str(val_to_str(rv.vals[c].clone()))
+            }
+            out.push_byte('\n')
+        }
+        .Ok(std.bytes.Bytes.into_str_lossy(move out))
+    } catch {
+        _ => .Err("SQL query failed"),
+    }
+    bsqlite.Database.close(move db)
+    res
+}

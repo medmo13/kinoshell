@@ -1,0 +1,378 @@
+/// kinoshell CLI — SQL-queryable lossless FFV1 visual terminal flight recorder in Blood.
+namespace kinoshell
+
+priv const VERSION: str = "kinoshell 0.0.1 (blood v0.0.22, pty + vt + ffv1 + bsqlite FTS5)"
+
+priv fn print_help() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("kinoshell — SQL-queryable lossless FFV1 visual terminal flight recorder\n")
+    std.sys.Stdio.eprintln("Usage:")
+    std.sys.Stdio.eprintln("  kinoshell rec -o <session.db> [--rows 24] [--cols 80] [--min-interval-ms 80] -- <cmd> [args...]")
+    std.sys.Stdio.eprintln("  kinoshell query <session.db> <fts5_query> [--export-png <dir>] [--json]")
+    std.sys.Stdio.eprintln("  kinoshell frame <session.db> <frame_id> -o <out.png>")
+    std.sys.Stdio.eprintln("  kinoshell diff <session.db> <id_a> <id_b>")
+    std.sys.Stdio.eprintln("  kinoshell info <session.db> [--json]")
+    std.sys.Stdio.eprintln("  kinoshell sql <session.db> <sql>")
+    std.sys.Stdio.eprintln("  kinoshell --version | --help")
+}
+
+priv fn write_stdout(s: str) -> u8 needs { std.sys.Stdio } {
+    let bs = std.bytes.of_str(s)
+    let ok = try {
+        std.sys.Stdio.write_out(bs.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_to_str(cmd: str, args: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(cmd)
+    for i in 0u64..args.len() {
+        out.push_byte(' ')
+        out.push_str(args[i])
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn run_rec(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, pty.PtySys } {
+    let out_path: str = "session.db"
+    let rows: u64 = 24u64
+    let cols: u64 = 80u64
+    let min_interval_ms: i64 = 80i64
+    let cmd_start: u64 = args.len()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--" {
+            cmd_start = i + 1u64
+            break
+        } else if a == "-o" || a == "--output" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("kinoshell: missing value for $a")
+                return 2u8
+            }
+            out_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--rows" {
+            if i + 1u64 >= args.len() { return 2u8 }
+            rows = std.num.parse_u64(args[i + 1u64]) catch {
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("kinoshell: invalid --rows '${args[i + 1u64]}'"); return 2u8 },
+                std.Overflow { .. } => { std.sys.Stdio.eprintln("kinoshell: --rows out of range"); return 2u8 },
+            }
+            i += 2u64
+        } else if a == "--cols" {
+            if i + 1u64 >= args.len() { return 2u8 }
+            cols = std.num.parse_u64(args[i + 1u64]) catch {
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("kinoshell: invalid --cols '${args[i + 1u64]}'"); return 2u8 },
+                std.Overflow { .. } => { std.sys.Stdio.eprintln("kinoshell: --cols out of range"); return 2u8 },
+            }
+            i += 2u64
+        } else if a == "--min-interval-ms" {
+            if i + 1u64 >= args.len() { return 2u8 }
+            min_interval_ms = std.num.parse_i64(args[i + 1u64]) catch {
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("kinoshell: invalid --min-interval-ms '${args[i + 1u64]}'"); return 2u8 },
+                std.Overflow { .. } => { std.sys.Stdio.eprintln("kinoshell: --min-interval-ms out of range"); return 2u8 },
+            }
+            i += 2u64
+        } else {
+            cmd_start = i
+            break
+        }
+    }
+    if cmd_start >= args.len() {
+        std.sys.Stdio.eprintln("kinoshell rec: missing command (pass -- <cmd> [args...])")
+        return 2u8
+    }
+    let program = args[cmd_start].clone()
+    let cmd_args: Vec<str> = []
+    for k in (cmd_start + 1u64)..args.len() {
+        cmd_args.push(args[k].clone())
+    }
+    let full_cmd = cmd_to_str(program, cmd_args.view_of())
+
+    let wr_res = kinoshell.core.SessionWriter.create(
+        out_path,
+        full_cmd,
+        rows,
+        cols,
+        kinoshell.core.DEFAULT_CELL_W,
+        kinoshell.core.DEFAULT_CELL_H,
+    )
+    let writer = match wr_res {
+        .Ok(w) => w,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("kinoshell: $msg")
+            return 1u8
+        },
+    }
+
+    let term = vt.Terminal.new(rows, cols)
+    let start_ns = std.sys.Clock.wall().ns
+    let last_frame_ms: i64 = -min_interval_ms - 1i64
+    let pending_dirty: bool = false
+    let ws = pty.WinSize.new(rows.to_u16(), cols.to_u16())
+    let p_res: Result<pty.Pty, str> = try {
+        .Ok(pty.Pty.spawn(program, cmd_args.view_of(), pty.SpawnOptions.new(ws))?)
+    } catch {
+        _ => .Err("failed to spawn '$program'"),
+    }
+    let p = match p_res {
+        .Ok(h) => h,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("kinoshell: $msg")
+            let fin = writer.finish(-1i64, 0i64)
+            if fin is .Err(emsg) { std.sys.Stdio.eprintln("kinoshell: $emsg") }
+            return 1u8
+        },
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    let last_redacted: bool = false
+    // Record initial frame (frame #1).
+    let _ = writer.push_frame(term, 0i64, false)
+    last_frame_ms = 0i64
+
+    loop {
+        buf.clear()
+        let got = pty.Pty.read_within(mut p, mut buf, std.time.millis(30i64)) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .TimedOut {
+                    0u64
+                } else {
+                    break
+                }
+            },
+        }
+        let now_ms: i64 = (std.sys.Clock.wall().ns - start_ns) / 1_000_000i64
+        let mode = pty.Pty.line_mode(p)
+        let is_pw = pty.LineMode.is_password_prompt(mode)
+        if got > 0u64 {
+            let chunk = buf.view_of()
+            let wr_stdout = try { std.sys.Stdio.write_out(chunk)?; true } catch { std.sys.IoError { .. } => false }
+            if !wr_stdout { break }
+            if !is_pw {
+                term.feed(chunk)
+            }
+            pending_dirty = true
+            last_redacted = is_pw
+            if term.has_dirty() || is_pw {
+                if now_ms - last_frame_ms >= min_interval_ms {
+                    let _ = writer.push_frame(term, now_ms, is_pw)
+                    term.clear_dirty()
+                    last_frame_ms = now_ms
+                    pending_dirty = false
+                }
+            }
+        } else if pty.Pty.is_eof(p) {
+            break
+        } else if pending_dirty && (now_ms - last_frame_ms >= min_interval_ms) {
+            let _ = writer.push_frame(term, now_ms, last_redacted)
+            term.clear_dirty()
+            last_frame_ms = now_ms
+            pending_dirty = false
+        }
+        if pty.Pty.try_wait(mut p).is_some() && pty.Pty.is_eof(p) {
+            break
+        }
+    }
+
+    let final_ms: i64 = (std.sys.Clock.wall().ns - start_ns) / 1_000_000i64
+    if pending_dirty || term.has_dirty() {
+        let _ = writer.push_frame(term, final_ms, last_redacted)
+        term.clear_dirty()
+    }
+    let st = pty.Pty.close(move p)
+    let exit_code: i64 = match st.code() {
+        .Some(c) => c.to_i64(),
+        .None => match st.signal() { .Some(s) => -(s.to_i64()), .None => -1i64 },
+    }
+    let fin = writer.finish(exit_code, final_ms)
+    if fin is .Err(emsg) { std.sys.Stdio.eprintln("kinoshell: $emsg") }
+    std.sys.Stdio.eprintln("kinoshell: recorded '$out_path' (${final_ms} ms, exit=$exit_code)")
+    if exit_code >= 0i64 { exit_code.to_u8() } else { 1u8 }
+}
+
+priv fn run_query(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("usage: kinoshell query <session.db> <fts5_query> [--export-png <dir>] [--json]")
+        return 2u8
+    }
+    let db_path = args[0].clone()
+    let match_expr = args[1].clone()
+    let export_dir: Option<str> = .None
+    let as_json: bool = false
+    let i: u64 = 2u64
+    while i < args.len() {
+        if args[i] == "--export-png" && i + 1u64 < args.len() {
+            export_dir = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if args[i] == "--json" {
+            as_json = true
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    let hits = match kinoshell.core.query_fts(db_path, match_expr) {
+        .Ok(h) => h,
+        .Err(msg) => { std.sys.Stdio.eprintln("kinoshell: $msg"); return 1u8 },
+    }
+    if export_dir is .Some(dir) {
+        let mk_ok = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+        if !mk_ok {
+            std.sys.Stdio.eprintln("kinoshell: failed to create export dir '$dir'")
+            return 1u8
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    if as_json { out.push_str("[\n") }
+    for idx in 0u64..hits.len() {
+        let h: view kinoshell.core.FrameHit = hits[idx]
+        if export_dir is .Some(dir) {
+            let png_path = std.path.join(dir, "frame_${h.id}.png")
+            let png_r = kinoshell.core.decode_frame_png(db_path, h.id)
+            match png_r {
+                .Ok(png) => {
+                    let w_ok = try { std.sys.Fs.write(png_path, png)?; true } catch { std.sys.IoError { .. } => false }
+                    if !w_ok { std.sys.Stdio.eprintln("kinoshell: failed to write '$png_path'") }
+                },
+                .Err(msg) => std.sys.Stdio.eprintln("kinoshell: $msg"),
+            }
+        }
+        if as_json {
+            let comma = if idx + 1u64 < hits.len() { "," } else { "" }
+            let red = if h.redacted { "true" } else { "false" }
+            out.push_str("  {\"id\":${h.id},\"ts_ms\":${h.ts_ms},\"ffv1_bytes\":${h.ffv1_bytes},\"redacted\":$red}$comma\n")
+        } else {
+            out.push_str("frame #${h.id}  t=${h.ts_ms}ms  ffv1=${h.ffv1_bytes}B  ${h.preview}\n")
+        }
+    }
+    if as_json { out.push_str("]\n") }
+    write_stdout(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+priv fn run_frame(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("usage: kinoshell frame <session.db> <frame_id> -o <out.png>")
+        return 2u8
+    }
+    let db_path = args[0].clone()
+    let fid = std.num.parse_i64(args[1]) catch {
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("kinoshell: invalid frame id '${args[1]}'"); return 2u8 },
+        std.Overflow { .. } => { std.sys.Stdio.eprintln("kinoshell: frame id out of range"); return 2u8 },
+    }
+    let out_path: str = "frame_${fid}.png"
+    let i: u64 = 2u64
+    while i < args.len() {
+        if (args[i] == "-o" || args[i] == "--output") && i + 1u64 < args.len() {
+            out_path = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    let png = match kinoshell.core.decode_frame_png(db_path, fid) {
+        .Ok(bs) => bs,
+        .Err(msg) => { std.sys.Stdio.eprintln("kinoshell: $msg"); return 1u8 },
+    }
+    let wr_ok = try { std.sys.Fs.write(out_path, png)?; true } catch { std.sys.IoError { .. } => false }
+    if !wr_ok {
+        std.sys.Stdio.eprintln("kinoshell: failed to write '$out_path'")
+        return 1u8
+    }
+    std.sys.Stdio.eprintln("kinoshell: exported frame #$fid -> '$out_path' (${png.len()} bytes)")
+    0u8
+}
+
+priv fn run_info(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 1u64 {
+        std.sys.Stdio.eprintln("usage: kinoshell info <session.db> [--json]")
+        return 2u8
+    }
+    let db_path = args[0].clone()
+    let as_json: bool = args.len() > 1u64 && args[1] == "--json"
+    let info = match kinoshell.core.session_info(db_path) {
+        .Ok(i) => i,
+        .Err(msg) => { std.sys.Stdio.eprintln("kinoshell: $msg"); return 1u8 },
+    }
+    let ratio_x10: u64 = if info.total_ffv1_bytes > 0u64 {
+        (info.total_raw_bytes * 10u64) / info.total_ffv1_bytes
+    } else {
+        0u64
+    }
+    let ri = ratio_x10 / 10u64
+    let rf = ratio_x10 % 10u64
+    if as_json {
+        return write_stdout("{\"width\":${info.width},\"height\":${info.height},\"rows\":${info.rows},\"cols\":${info.cols},\"frames\":${info.frame_count},\"redacted\":${info.redacted_count},\"raw_bytes\":${info.total_raw_bytes},\"ffv1_bytes\":${info.total_ffv1_bytes},\"ratio\":\"${ri}.${rf}x\",\"exit_code\":${info.exit_code},\"duration_ms\":${info.duration_ms}}\n")
+    }
+    let txt = "command:    ${info.command}\ngrid:       ${info.cols}x${info.rows} cells (${info.width}x${info.height} px, ${info.cell_w}x${info.cell_h} cell)\nframes:     ${info.frame_count} (${info.redacted_count} redacted)\nraw rgb8:   ${info.total_raw_bytes} bytes\nffv1 v3.4:  ${info.total_ffv1_bytes} bytes (${ri}.${rf}x lossless compression)\nduration:   ${info.duration_ms} ms\nexit code:  ${info.exit_code}\n"
+    write_stdout(txt)
+}
+
+priv fn run_diff(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 3u64 {
+        std.sys.Stdio.eprintln("usage: kinoshell diff <session.db> <id_a> <id_b>")
+        return 2u8
+    }
+    let a = std.num.parse_i64(args[1]) catch {
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("kinoshell: invalid frame id '${args[1]}'"); return 2u8 },
+        std.Overflow { .. } => { std.sys.Stdio.eprintln("kinoshell: frame id out of range"); return 2u8 },
+    }
+    let b = std.num.parse_i64(args[2]) catch {
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("kinoshell: invalid frame id '${args[2]}'"); return 2u8 },
+        std.Overflow { .. } => { std.sys.Stdio.eprintln("kinoshell: frame id out of range"); return 2u8 },
+    }
+    match kinoshell.core.diff_frames(args[0], a, b) {
+        .Ok(d) => write_stdout(d),
+        .Err(msg) => { std.sys.Stdio.eprintln("kinoshell: $msg"); 1u8 },
+    }
+}
+
+priv fn run_sql(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("usage: kinoshell sql <session.db> <sql>")
+        return 2u8
+    }
+    match kinoshell.core.run_sql_tsv(args[0], args[1]) {
+        .Ok(t) => write_stdout(t),
+        .Err(msg) => { std.sys.Stdio.eprintln("kinoshell: $msg"); 1u8 },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let args = std.os.args()
+        if args.len() == 0u64 {
+            print_help()
+            return 0u8
+        }
+        let sub = args[0].clone()
+        let rest: Vec<str> = []
+        for i in 1u64..args.len() {
+            rest.push(args[i].clone())
+        }
+        if sub == "-h" || sub == "--help" || sub == "help" {
+            print_help()
+            0u8
+        } else if sub == "-V" || sub == "--version" || sub == "version" {
+            write_stdout("$VERSION\n")
+        } else if sub == "rec" || sub == "record" {
+            run_rec(rest.view_of())
+        } else if sub == "query" || sub == "search" {
+            run_query(rest.view_of())
+        } else if sub == "frame" || sub == "export" {
+            run_frame(rest.view_of())
+        } else if sub == "diff" {
+            run_diff(rest.view_of())
+        } else if sub == "info" || sub == "stat" {
+            run_info(rest.view_of())
+        } else if sub == "sql" {
+            run_sql(rest.view_of())
+        } else {
+            std.sys.Stdio.eprintln("kinoshell: unknown command '$sub' (try --help)")
+            2u8
+        }
+    }
+}

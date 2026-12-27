@@ -1,0 +1,6 @@
+Package {
+    name: "vt"
+    src: "."
+    deps: [Dep { name: "ui.tokens" }]
+    caps: []
+}

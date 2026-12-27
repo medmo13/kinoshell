@@ -1,0 +1,59 @@
+Package {
+    name: "pty"
+    src: "."
+    caps: []
+    deps: []
+    ffi: Ffi {
+        symbols: [
+            "blood_pty_*",
+            "CreatePipe",
+            "CreateNamedPipeW",
+            "CreateFileW",
+            "CreateEventW",
+            "ResetEvent",
+            "GetOverlappedResult",
+            "CancelIoEx",
+            "GetCurrentProcessId",
+            "GetTickCount64",
+            "SetHandleInformation",
+            "CreatePseudoConsole",
+            "ResizePseudoConsole",
+            "ClosePseudoConsole",
+            "InitializeProcThreadAttributeList",
+            "UpdateProcThreadAttribute",
+            "DeleteProcThreadAttributeList",
+            "CreateJobObjectW",
+            "SetInformationJobObject",
+            "AssignProcessToJobObject",
+            "TerminateJobObject",
+            "CreateProcessW",
+            "GetFileAttributesW",
+            "ResumeThread",
+            "GetExitCodeProcess",
+            "TerminateProcess",
+            "WaitForSingleObject",
+            "ReadFile",
+            "WriteFile",
+            "PeekNamedPipe",
+            "CloseHandle",
+            "GetLastError",
+            "SetLastError",
+            "Sleep",
+            "GetProcessHeap",
+            "HeapAlloc",
+            "HeapFree",
+            "GetEnvironmentStringsW",
+            "FreeEnvironmentStringsW",
+            "lstrlenW",
+            "WideCharToMultiByte",
+        ]
+        macos: Link {
+            c_sources: ["pty.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
+        linux: Link {
+            c_sources: ["pty.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
+    }
+}

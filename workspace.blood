@@ -1,0 +1,12 @@
+Workspace {
+    members: [
+        "core"
+        "cli"
+        "vendor/pkg/ui/tokens"
+        "vendor/pkg/vt"
+        "vendor/pkg/ffv1"
+        "vendor/pkg/bsqlite"
+        "vendor/pkg/image"
+        "vendor/pkg/pty"
+    ]
+}
